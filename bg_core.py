@@ -67,7 +67,18 @@ DEFAULTS = {'influence': 0.0, 'smooth_mm': 1.0, 'clearance': 0.2, 'thickness': 3
             'guide_edge_round': 0.0, 'guide_spin': 0.0, 'hole_d': 3.5, 'output': 1,
             'hole_from_cyl': True,
             'pent_d': 6.0, 'pent_hole_d': 2.0, 'pent_h': 10.5, 'pent_top_round': 1.0,
-            'facet_tol': 0.05}
+            'facet_tol': 0.05, 'preset': 0}
+# Guide Base presets: name -> the values it sets (mm, deg). The last item of the
+# dropdown is always 'Custom'; touching any of these values selects it.
+PRESETS = [
+    ('Radius Osteotomy', {
+        'hole_from_cyl': True,
+        'guide_d': 5.2, 'guide_h': 10.5, 'guide_top_round': 1.2,
+        'pent_d': 5.5, 'pent_h': 10.0, 'pent_top_round': 1.0,
+        'guide_clear': 0.4, 'guide_spin': 0.0,
+        'clearance': 0.2, 'thickness': 3.5, 'round': 1.5, 'round_contact': 0.2}),
+]
+PRESET_KEYS = sorted({k for _, v in PRESETS for k in v})
 # the drill guides of a distal radius test case, measured: hole = the reference
 # cylinder, outside 5.2 mm (a pentagon inscribed in it), top 10 mm above the bone along the
 # axis, bottom on the bone offset by 0.5 mm, 1 mm rounds (cylinder: top rim;
@@ -1049,12 +1060,28 @@ def brep_report(p, rep):
     if gap:
         txt += ('\nMeasured: base %.3f mm from the bone at the closest (clearance %.2f), '
                 'overlap %.3f mm3.' % (gap['min_mm'], p['clearance'], gap['overlap_mm3']))
+    if rep.get('clearance_from') == 'bone offset':
+        txt += ('\nUnderside: the bone itself offset by %.2f mm (%d bone faces), so the gap '
+                'is %.2f mm wherever the base sits on the bone; the fitted surface shapes '
+                'only the top.' % (p['clearance'], rep.get('bone_faces_offset', 0),
+                                   p['clearance']))
+    elif f.get('above_mm'):
+        g0 = p['clearance'] + rep.get('clearance_added_mm', 0.0)
+        a = f['above_mm']
+        txt += ('\nGap to the bone inside the outline: median %.2f, 95 %% under %.2f, '
+                'max %.2f mm (surface control spacing %.2f mm).'
+                % (g0 + a[0], g0 + a[1], g0 + a[2], f.get('spacing_mm', 0.0)))
     for key, label in (('rim', 'Rim round'), ('contact', 'Contact edge round')):
         rr = rep.get(key)
         if not rr:
             continue
         failed = ', '.join('%.1f' % x for x in rr.get('failed_mm') or [])
-        if rr.get('ok') and failed:
+        if rr.get('ok') and rr.get('mode') == 'variable':
+            txt += ('\n%s %.2f mm: done, lowered to %.2f mm at the tightest convex bend '
+                    '(%.2f mm radius) and back up within %.0f of %.0f mm of rim; the outline '
+                    'is not moved.' % (label, rr['radius_mm'], rr['min_mm'],
+                                       rr['tightest_bend_mm'], rr['lowered_mm'], rr['rim_mm']))
+        elif rr.get('ok') and failed:
             txt += ('\n%s %.2f mm: built at %.2f mm (Fusion refused %s mm).'
                     % (label, rr['radius_mm'], rr['built_mm'], failed))
         elif rr.get('ok'):
@@ -1230,6 +1257,17 @@ def on_created(app, cmd):
         refresh_curve(app, cmd)
     else:
         cmd.setDialogInitialSize(380, 640)
+        pi = int(o.get('preset', 0))
+        if 0 <= pi < len(PRESETS):
+            o.update(PRESETS[pi][1])
+        else:
+            pi = len(PRESETS)
+        dd = inputs.addDropDownCommandInput('preset', 'Preset',
+                                            adsk.core.DropDownStyles.TextListDropDownStyle)
+        for k, (name, _) in enumerate(PRESETS + [('Custom', None)]):
+            dd.listItems.add(name, k == pi, '')
+        dd.tooltip = ('A preset sets the tube and base values below. Changing any of '
+                      'them switches to Custom.')
         b = inputs.addSelectionInput('bone', 'Bone', 'The bone the guide sits on: a solid '
                                      'or Form body (a mesh: convert it first, Mesh to Part)')
         b.addSelectionFilter('SolidBodies')
@@ -1316,7 +1354,43 @@ def base_params(inputs):
                'pent_d', 'pent_hole_d', 'pent_h', 'pent_top_round')})
     p['guide_spin'] = math.degrees(inputs.itemById('guide_spin').value)
     p['hole_from_cyl'] = bool(inputs.itemById('hole_from_cyl').value)
+    it = inputs.itemById('preset').selectedItem
+    p['preset'] = it.index if it else len(PRESETS)
     return p
+
+
+def _preset_value(inputs, k):
+    v = inputs.itemById(k).value
+    if k == 'hole_from_cyl':
+        return bool(v)
+    return math.degrees(v) if k == 'guide_spin' else v * CM
+
+
+def apply_preset(inputs, k):
+    for key, val in PRESETS[k][1].items():
+        inp = inputs.itemById(key)
+        if key == 'hole_from_cyl':
+            inp.value = bool(val)
+        else:
+            inp.value = math.radians(val) if key == 'guide_spin' else val * MM
+    own = inputs.itemById('hole_from_cyl').value
+    for key in ('hole_d', 'pent_hole_d'):
+        inputs.itemById(key).isVisible = not own
+
+
+def sync_preset(inputs):
+    """Select the preset whose values the dialog holds, else Custom. Comparing
+    instead of flagging 'user edited' keeps this right whatever order Fusion fires
+    the change events in while a preset is being written."""
+    match = len(PRESETS)
+    for k, (_, vals) in enumerate(PRESETS):
+        if all(abs(float(_preset_value(inputs, key)) - float(v)) < 1e-6
+               for key, v in vals.items()):
+            match = k
+            break
+    items = inputs.itemById('preset').listItems
+    if not items.item(match).isSelected:
+        items.item(match).isSelected = True
 
 
 def picked_tubes(inputs):
@@ -1450,6 +1524,13 @@ def on_input_changed(app, cmd, iid):
     cid = _cmd_id(cmd)
     inputs = cmd.commandInputs
     if cid != CMD_CURVE:
+        if iid == 'preset':
+            it = inputs.itemById('preset').selectedItem
+            if it and it.index < len(PRESETS):
+                apply_preset(inputs, it.index)
+            return
+        if iid in PRESET_KEYS:
+            sync_preset(inputs)
         if iid == 'hole_from_cyl':
             own = inputs.itemById('hole_from_cyl').value
             for k in ('hole_d', 'pent_hole_d'):
@@ -1673,7 +1754,7 @@ _TOOLTIPS = {
 }
 
 
-def install(app, ui, created_handler_factory):
+def _install_native(app, ui, created_handler_factory):
     placed = []
     for cmd_id, name in CMD_NAMES.items():
         old = ui.commandDefinitions.itemById(cmd_id)
@@ -1691,7 +1772,7 @@ def install(app, ui, created_handler_factory):
     return '; '.join(placed)
 
 
-def uninstall(ui):
+def _uninstall_native(ui):
     for cmd_id in CMD_NAMES:
         for pid in PANELS:
             panel = ui.allToolbarPanels.itemById(pid)
@@ -2892,3 +2973,21 @@ DEV_COMMANDS = {
     'dialog': dev_dialog,
     'terminate': dev_terminate,
 }
+
+# --- PSD toolbar tab (psd_tab.py, shared by the suite) ----------------------------------- #
+
+PSD_ENTRIES = [(CMD_CURVE, 'implant'), (CMD_BASE, 'implant')]
+
+
+def install(*args):
+    res = _install_native(*args)
+    import psd_tab
+    psd_tab.adopt(args[1], PSD_ENTRIES)
+    return res
+
+
+def uninstall(ui):
+    import psd_tab
+    for cid, _g in PSD_ENTRIES:
+        psd_tab.unplace(ui, cid)
+    _uninstall_native(ui)

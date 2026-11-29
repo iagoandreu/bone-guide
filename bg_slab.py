@@ -872,7 +872,7 @@ def ease_convex(bone, P, N, out, r_min, step=0.25, heights=(0.0,)):
 # --------------------------------------------------------------------------- #
 
 def bone_surface(bone, Q, spacing=3.0, margin=4.0, fair=0.02, log=None, rim=0.0,
-                 height=0.0, do_open=True):
+                 height=0.0, do_open=False, tol=0.03):
     """One bicubic NURBS face lying on the bone over the outline and `margin` mm
     round it, u x v along the bone's outward normal. Fusion splits it with the
     outline (closest point), keeps the inside, and thickens that single face -
@@ -915,19 +915,31 @@ def bone_surface(bone, Q, spacing=3.0, margin=4.0, fair=0.02, log=None, rim=0.0,
     lo, hi = UV.min(0), UV.max(0)
     Lu, Lv = hi - lo
     W = (UV - lo) / (hi - lo)
-    nu = int(np.clip(round(Lu / spacing) + 3, 6, 90))
-    nv = int(np.clip(round(Lv / spacing) + 3, 6, 90))
     sel = subsample(len(V), 40000)
-    net, ku, kv = fit_free(W[sel], V[sel], nu, nv, fair)
     _pp, ins = cKDTree(Vb).query(V)
     inside = inside_v[ins]
     chk = np.where(inside)[0]
     chk = chk[subsample(len(chk), 200000, 2)]
-    S = eval_surface(net, ku, kv, W[chk])
-    Sb, Nsb, _fs = bone.closest(S)
-    # how far the surface dips INTO the bone: the clearance is added on top of it
-    sunk = np.einsum('ij,ij->i', Sb - S, Nsb)
-    dev = np.linalg.norm(Sb - S, axis=1)
+    # the control spacing is refined until the face is within tol of the bone
+    # inside the outline: the dip below is added to the clearance EVERYWHERE,
+    # so a coarse face on a small, curved bone (a radius) made the gap 0.2 at
+    # one spot and up to 0.7 mm elsewhere
+    tried = []
+    sp = float(spacing)
+    while True:
+        nu = int(np.clip(round(Lu / sp) + 3, 6, 120))
+        nv = int(np.clip(round(Lv / sp) + 3, 6, 120))
+        net, ku, kv = fit_free(W[sel], V[sel], nu, nv, fair * (sp / spacing) ** 2)
+        S = eval_surface(net, ku, kv, W[chk])
+        Sb, Nsb, _fs = bone.closest(S)
+        # how far the surface dips INTO the bone: the clearance is added on top of it
+        sunk = np.einsum('ij,ij->i', Sb - S, Nsb)
+        dev = np.linalg.norm(Sb - S, axis=1)
+        tried.append([round(sp, 3), nu, nv, round(float(dev.max()), 4)])
+        log('bone surface spacing %.2f: %dx%d, %.3f mm max off' % (sp, nu, nv, dev.max()))
+        if dev.max() <= tol or sp <= 0.8 or nu == 120 or nv == 120:
+            break
+        sp = max(0.8, sp * min(0.8, math.sqrt(tol / dev.max())))
     eased_rep = {}
     if rim > 0:
         P, eased_rep = open_for_rim(bone, P, V, F, UV, lo, hi, net, ku, kv, out,
@@ -943,9 +955,14 @@ def bone_surface(bone, Q, spacing=3.0, margin=4.0, fair=0.02, log=None, rim=0.0,
     # a point well inside the outline: the inside vertex farthest from it
     din, _j = cKDTree(P).query(V[chk])
     k = chk[int(np.argmax(din))]
-    rep = {'nu': nu, 'nv': nv, 'map_mm': [float(Lu), float(Lv)],
+    rep = {'nu': nu, 'nv': nv, 'map_mm': [float(Lu), float(Lv)], 'spacing_mm': round(sp, 3),
+           'spacing_tried': tried,
            'dev_max_mm': float(dev.max()), 'dev_p99_mm': float(np.percentile(dev, 99)),
            'sunk_max_mm': float(max(0.0, sunk.max())),
+           # height of the face above the bone inside the outline (p50, p95, max):
+           # the gap there is clearance + sunk_max + this
+           'above_mm': [float(np.percentile(-sunk, 50)), float(np.percentile(-sunk, 95)),
+                        float((-sunk).max())],
            'outline_mm': float(E.arclength(P)[-1]),
            'inside': V[k].tolist(), 'inside_normal': Nv[k].tolist(),
            'inside_depth_mm': float(din.max()), **eased_rep}

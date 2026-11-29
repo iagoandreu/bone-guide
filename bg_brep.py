@@ -144,6 +144,136 @@ def fillet_down(comp, edges_of, r_mm, chain=True, step=0.2, search=True):
     return False, 0.0, first, tried
 
 
+def _ordered_chain(face):
+    """The outer loop of `face` as (edge, reversed) in loop order."""
+    loop = next((lp for lp in face.loops if lp.isOuter), face.loops.item(0))
+    return [(ce.edge, ce.isOpposedToEdge) for ce in loop.coEdges]
+
+
+def rim_profile(face, r_mm, cap=0.75, step_mm=0.25):
+    """Where along the rim of `face` a round of r_mm cannot roll: a convex bend
+    of radius R takes at most about cap x R. Returns (positions 0..1 along the
+    loop's length, radii mm, tightest convex bend mm, total length mm, edges in
+    loop order): r_mm wherever the rim allows it, lowered smoothly at tight
+    bends only - the outline itself is not moved."""
+    chain = _ordered_chain(face)
+    kg, ds = [], []
+    for edge, rev in chain:
+        ev = edge.evaluator
+        ok, t0, t1 = ev.getParameterExtents()
+        ok, L = ev.getLengthAtParameter(t0, t1)
+        n = max(8, int(L * CM / step_mm))
+        ts = [t0 + (t1 - t0) * (k + 0.5) / n for k in range(n)]
+        if rev:
+            ts = ts[::-1]
+        for t in ts:
+            ok, p = ev.getPointAtParameter(t)
+            ok, d = ev.getFirstDerivative(t)
+            ok, kdir, kap = ev.getCurvature(t)
+            T = _unit(_v(d))
+            if rev:
+                T = (-T[0], -T[1], -T[2])
+            ok, nrm = face.evaluator.getNormalAtPoint(p)
+            b = _cross(_unit(_v(nrm)), T)            # into the face, up to a sign
+            kv = _v(kdir)
+            kg.append(kap / CM * _dot(_unit(kv), b) if _dot(kv, kv) > 1e-20 else 0.0)
+            ds.append(L * CM / n)
+    if sum(k * d for k, d in zip(kg, ds)) < 0:      # a closed rim turns +2 pi inward
+        kg = [-k for k in kg]
+    m = len(kg)
+    sm = [(kg[i - 1] + 2 * kg[i] + kg[(i + 1) % m]) / 4.0 for i in range(m)]
+    rad = [min(r_mm, cap / k) if k > 1e-9 else r_mm for k in sm]
+    # the lowered radius spreads one radius each way, then changes no faster
+    # than 0.4 mm per mm along the rim (both ways round the loop)
+    w = max(1, int(r_mm / step_mm))
+    rad = [min(rad[(i + j) % m] for j in range(-w, w + 1)) for i in range(m)]
+    for _ in range(2):
+        for i in range(m):
+            rad[i] = min(rad[i], rad[i - 1] + 0.4 * ds[i])
+        for i in range(m - 1, -1, -1):
+            rad[i] = min(rad[i], rad[(i + 1) % m] + 0.4 * ds[i])
+    total = sum(ds)
+    s, acc = [], 0.0
+    for d in ds:
+        s.append((acc + 0.5 * d) / total)
+        acc += d
+    tight = min((1.0 / k for k in sm if k > 1e-9), default=float('inf'))
+    return s, rad, tight, total, [e for e, _r in chain]
+
+
+def variable_fillet(comp, edges, s, rad, r_mm, every_mm, total):
+    """Variable-radius round on the chained rim edges: r_mm where the rim
+    allows it, the profile `rad` elsewhere. (ok, message, points used)."""
+    keep = []
+    last = -1e9
+    for i, si in enumerate(s):
+        near_low = any(rad[j] < r_mm - 1e-3 for j in range(max(0, i - 2), min(len(rad), i + 3)))
+        if near_low and (si - last) * total >= every_mm:
+            keep.append(i)
+            last = si
+    if not keep:
+        return fillet(comp, edges, r_mm * MM, True) + (0,)
+    coll = adsk.core.ObjectCollection.create()
+    for e in edges:
+        coll.add(e)
+    VI = adsk.core.ValueInput
+    r0 = 0.5 * (rad[0] + rad[-1])
+    try:
+        fin = comp.features.filletFeatures.createInput()
+        es = fin.edgeSetInputs.addVariableRadiusEdgeSet(
+            coll, VI.createByReal(r0 * MM), VI.createByReal(r0 * MM), len(edges) == 1)
+        es.setMidRadii([VI.createByReal(rad[i] * MM) for i in keep],
+                       [VI.createByReal(min(0.999, max(0.001, s[i]))) for i in keep])
+        comp.features.filletFeatures.add(fin)
+        return True, '', len(keep)
+    except Exception as exc:
+        return False, str(exc).splitlines()[-1][:200], len(keep)
+
+
+def rim_round(comp, face_of, r_mm):
+    """The rim round that keeps the outline: r_mm all round if Fusion takes it;
+    otherwise the same round lowered only at the convex bends too tight for it
+    (variable radius, caps 0.75 / 0.6 / 0.45 x the bend radius); last, a
+    constant round stepped down 0.2 mm at a time. Returns a report dict."""
+    face = face_of()
+    edges = [e for e in face.edges] if face else []
+    if not edges:
+        return {'ok': False, 'msg': 'edges not found', 'radius_mm': r_mm, 'built_mm': 0.0,
+                'failed_mm': [], 'edges': 0}
+    out = {'radius_mm': r_mm, 'edges': len(edges), 'failed_mm': []}
+    ok, msg = fillet(comp, edges, r_mm * MM, True)
+    if ok:
+        out.update(ok=True, msg='', built_mm=r_mm, mode='constant')
+        return out
+    out['msg'] = msg
+    out['failed_mm'].append(round(r_mm, 2))
+    for cap in (0.75, 0.6, 0.45):
+        try:
+            s, rad, tight, total, chain = rim_profile(face_of(), r_mm, cap)
+        except Exception as exc:
+            out['profile_error'] = str(exc)[:200]
+            break
+        ok, msg, npts = variable_fillet(comp, chain, s, rad, r_mm, 1.0, total)
+        out.setdefault('variable_tries', []).append(
+            {'cap': cap, 'ok': ok, 'min_mm': round(min(rad), 2), 'points': npts, 'msg': msg})
+        if ok:
+            low = sum(1 for r in rad if r < r_mm - 1e-3) / float(len(rad))
+            out.update(ok=True, built_mm=r_mm, mode='variable', min_mm=round(min(rad), 3),
+                       tightest_bend_mm=round(tight, 3), lowered_mm=round(low * total, 1),
+                       rim_mm=round(total, 1))
+            return out
+    r = round(r_mm - 0.2, 6)
+    while r > 0.05:
+        ok, msg = fillet(comp, [e for e in face_of().edges], r * MM, True)
+        if ok:
+            out.update(ok=True, built_mm=r, mode='constant (stepped down)')
+            return out
+        out['failed_mm'].append(round(r, 2))
+        r = round(r - 0.2, 6)
+    out.update(ok=False, built_mm=0.0, mode='none')
+    return out
+
+
 def run_tag():
     """Suffix that keeps this run's bodies apart from an earlier guide's in the
     same component (their names are how the build finds them again)."""
@@ -335,7 +465,8 @@ def _build_base_surface(app, srv_ask, bone_paths, curves, p, rep, log, made, bon
     t0 = time.time()
     r = srv_ask({'op': 'surface', 'coords': bone_paths['coords'], 'tris': bone_paths['tris'],
                  'pts': pts_mm, 'spacing': float(p.get('surface_spacing', 3.0)),
-                 'margin': 4.0, 'height': c + t, 'open': not p.get('_no_ease'),
+                 'margin': 4.0, 'height': c + t, 'open': bool(p.get('ease_outline', False)),
+                 'tol': float(p.get('surface_tol', 1.0)),
                  'rim': max(float(p.get('round', 0.0)), float(p.get('round_contact', 0.0)))})
     rep['engine_s'] = round(time.time() - t0, 1)
     rep['fit'] = r['report']
@@ -352,7 +483,8 @@ def _build_base_surface(app, srv_ask, bone_paths, curves, p, rep, log, made, bon
         last = attempt == len(starts) - 1
         guide = _base_attempt(app, comp, r, curves, p, rep, c, t, bone, start, mine, tag, last)
         made.extend(mine)
-        rim_ok = rep.get('rim', {}).get('ok', True)
+        rim = rep.get('rim', {})
+        rim_ok = rim.get('ok', True) and rim.get('mode', 'constant') in ('constant', 'variable')
         rep['attempts'] = attempt + 1
         if rim_ok or last:
             break
@@ -441,10 +573,10 @@ def _base_attempt(app, comp, r, curves, p, rep, c, t, bone, start, made, tag, se
 
     t1 = time.time()
 
-    def thicken(d_mm, name):
+    def thicken(d_mm, name, src=None):
         before = set(b.entityToken for b in comp.bRepBodies)
         fc = adsk.core.ObjectCollection.create()
-        fc.add(face)
+        fc.add(src or face)
         tin = comp.features.thickenFeatures.createInput(
             fc, adsk.core.ValueInput.createByReal(sign * d_mm * MM), False,
             adsk.fusion.FeatureOperations.NewBodyFeatureOperation, False)
@@ -456,12 +588,19 @@ def _base_attempt(app, comp, r, curves, p, rep, c, t, bone, start, made, tag, se
         return new[0]
 
     # where the fitted face dips into the bone, the clearance starts from there:
-    # both thickenings go up by the dip, so the gap is at least c and the base
-    # stays t thick
+    # both thickenings go up by the dip, so the base stays at least t thick
     dip = float(r['report'].get('sunk_max_mm', 0.0)) if c > 0 else 0.0
     rep['clearance_added_mm'] = round(dip, 3)
-    guide = thicken(c + dip + t, BASE)
-    if c > 0:
+    bone_cut = (c > 0 and adsk.fusion.BRepBody.cast(bone) is not None
+                and p.get('clearance_from', 'bone') == 'bone')
+    if bone_cut:
+        # the fitted face only shapes the top; the bottom is the bone itself
+        # offset by c, so the gap is c wherever the base sits on the bone
+        guide = _bone_offset_base(comp, face, sign, nb, q, bone, c, dip, t, r, rep,
+                                  made, thicken, BASE, tag)
+    else:
+        guide = thicken(c + dip + t, BASE)
+    if c > 0 and not bone_cut:
         inner = thicken(c + dip, 'Guide base clearance' + tag)
         made.append(combine(comp, guide, [inner],
                             adsk.fusion.FeatureOperations.CutFeatureOperation, False))
@@ -517,9 +656,20 @@ def _base_attempt(app, comp, r, curves, p, rep, c, t, bone, start, made, tag, se
         rr = float(p.get(pkey, 0.0)) * MM
         if rr <= 0:
             continue
+
+        def face_of(h=h):
+            return _face_at(comp, named(comp, BASE), _add(q, nb, h * MM))
+
         def edges_of():
-            f = _face_at(comp, named(comp, BASE), _add(q, nb, h * MM))
+            f = face_of()
             return [e for e in f.edges] if f else []
+        if key == 'top' and not p.get('_constant_rim'):
+            rep[label] = rim_round(comp, face_of, rr * CM)
+            guide = named(comp, BASE)
+            continue
+        if key == 'bottom' and bone_cut:
+            def edges_of():
+                return _contact_edges(named(comp, BASE), bone, c)
         n_edges = len(edges_of())
         ok, built, msg, tried = fillet_down(comp, edges_of, rr * CM, True, 0.2,
                                             search or key == 'bottom')
@@ -528,6 +678,116 @@ def _base_attempt(app, comp, r, curves, p, rep, c, t, bone, start, made, tag, se
         guide = named(comp, BASE)
     rep['rim_s'] = round(time.time() - t1, 1)
     return guide
+
+
+def _new_bodies(comp, before):
+    return [b for b in comp.bRepBodies if b.entityToken not in before]
+
+
+def _contact_edges(body, bone, c_mm):
+    """The bottom rim of a base whose underside is the bone offset by c: the
+    edges between underside faces (a step of c + 0.1 mm along the face's
+    outward normal lands inside the bone) and the rest (wall, rim round)."""
+    IN = adsk.fusion.PointContainment.PointInsidePointContainment
+    under = set()
+    for f in body.faces:
+        pt = f.pointOnFace
+        ok, uv = f.evaluator.getParameterAtPoint(pt)
+        ok, n = f.evaluator.getNormalAtParameter(uv)
+        if bone.pointContainment(_pt(_add(_v(pt), _unit(_v(n)), (c_mm + 0.1) * MM))) == IN:
+            under.add(f.tempId)
+    return [e for e in body.edges
+            if len(set(f.tempId in under for f in e.faces)) == 2]
+
+
+def _bone_offset_base(comp, face, sign, nb, q, bone, c, dip, t, r, rep, made, thicken,
+                      BASE, tag):
+    """The base whose bottom is the bone offset by c: the fitted face lowered
+    below the bone, thickened to the same top as before, then split by the
+    bone's faces offset by c and the piece on the bone side removed."""
+    VI = adsk.core.ValueInput
+    NEW = adsk.fusion.FeatureOperations.NewBodyFeatureOperation
+    OUT = adsk.fusion.PointContainment.PointOutsidePointContainment
+    above = r['report'].get('above_mm') or [0.0, 0.0, 0.5]
+    down = max(0.0, float(above[2])) + c + 0.3
+    H = c + dip + t
+
+    def offset(faces, d_mm, name):
+        before = set(b.entityToken for b in comp.bRepBodies)
+        fc = adsk.core.ObjectCollection.create()
+        for f in faces:
+            fc.add(f)
+        oin = comp.features.offsetFeatures.createInput(fc, VI.createByReal(d_mm * MM), NEW, False)
+        feat = comp.features.offsetFeatures.add(oin)
+        made.append(feat)
+        new = _new_bodies(comp, before)
+        if len(new) != 1:
+            raise RuntimeError('offset by %.2f mm gave %d bodies' % (d_mm, len(new)))
+        new[0].name = name
+        return feat, new[0]
+
+    # 1. the fitted face lowered by `down`, into the bone everywhere
+    low_pt = _add(q, nb, -down * MM)
+    feat, low = offset([face], -sign * down, 'Guide base lowered' + tag)
+    if not _face_at(comp, low, low_pt, 0.02):
+        feat.deleteMe()
+        made.remove(feat)
+        feat, low = offset([face], sign * down, 'Guide base lowered' + tag)
+        if not _face_at(comp, low, low_pt, 0.02):
+            raise RuntimeError('could not lower the fitted face by %.2f mm' % down)
+    rep['lowered_mm'] = round(down, 3)
+
+    # 2. thickened up to the same top as the face-only base
+    guide = thicken(H + down, BASE, low.faces.item(0))
+    if not _face_at(comp, guide, _add(q, nb, H * MM)):
+        raise RuntimeError('the lowered face thickened the wrong way')
+    low.isLightBulbOn = False
+
+    # 3. the bone's faces under the base, offset outward by c
+    gb = guide.boundingBox
+    m = 2.0 * MM
+    lo = (gb.minPoint.x - m, gb.minPoint.y - m, gb.minPoint.z - m)
+    hi = (gb.maxPoint.x + m, gb.maxPoint.y + m, gb.maxPoint.z + m)
+    near = []
+    for f in bone.faces:
+        b = f.boundingBox
+        if (b.maxPoint.x >= lo[0] and b.minPoint.x <= hi[0] and b.maxPoint.y >= lo[1]
+                and b.minPoint.y <= hi[1] and b.maxPoint.z >= lo[2] and b.minPoint.z <= hi[2]):
+            near.append(f)
+    rep['bone_faces_offset'] = len(near)
+    feat, wrap = offset(near, c, 'Guide base bone offset' + tag)
+    if bone.pointContainment(wrap.faces.item(0).pointOnFace) != OUT:
+        feat.deleteMe()
+        made.remove(feat)
+        feat, wrap = offset(near, -c, 'Guide base bone offset' + tag)
+
+    # 4. split the base by it and keep the piece away from the bone
+    mid = _pt(_add(q, nb, (c + dip + 0.5 * t) * MM))
+    for extend in (False, True):
+        before = set(b.entityToken for b in comp.bRepBodies)
+        try:
+            sin = comp.features.splitBodyFeatures.createInput(guide, wrap, extend)
+            made.append(comp.features.splitBodyFeatures.add(sin))
+        except Exception as exc:
+            rep.setdefault('split_errors', []).append(str(exc).splitlines()[-1][:160])
+            continue
+        pieces = [b for b in comp.bRepBodies if b.isSolid and
+                  (b.entityToken not in before or b.name == BASE)]
+        keep = [b for b in pieces if b.pointContainment(mid) !=
+                adsk.fusion.PointContainment.PointOutsidePointContainment]
+        if len(keep) != 1:
+            raise RuntimeError('splitting by the bone offset left %d pieces round the base'
+                               % len(keep))
+        for b in pieces:
+            if b.entityToken != keep[0].entityToken:
+                made.append(comp.features.removeFeatures.add(b))
+        keep[0].name = BASE
+        rep['split_extended'] = extend
+        rep['clearance_from'] = 'bone offset'
+        wrap.isLightBulbOn = False
+        return keep[0]
+    raise RuntimeError('the bone offset did not split the base: %s'
+                       % '; '.join(rep.get('split_errors', [])))
 
 
 def body_gap(body, bone):

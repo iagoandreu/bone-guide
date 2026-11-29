@@ -1082,7 +1082,7 @@ def serve():
                 net, ku, kv, rep = bg_slab.bone_surface(
                     b, Q, float(req.get('spacing', 3.0)), float(req.get('margin', 4.0)),
                     rim=float(req.get('rim', 0.0)), height=float(req.get('height', 0.0)),
-                    do_open=bool(req.get('open', True)))
+                    do_open=bool(req.get('open', False)), tol=float(req.get('tol', 0.03)))
                 rep['secs'] = time.time() - t0
                 out = {'net': net.reshape(-1, 3).tolist(), 'nu': int(net.shape[0]),
                        'nv': int(net.shape[1]), 'ku': ku.tolist(), 'kv': kv.tolist(),

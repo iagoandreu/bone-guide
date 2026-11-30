@@ -1171,6 +1171,22 @@ def _cmd_id(cmd):
         return '?'
 
 
+def _prepick_bone(app, sel):
+    """Osteotomy Planner leaves the bone to use (whole bone for a guide, reconstruction
+    for an implant) as a one-shot design attribute; pick it and clear the attribute."""
+    try:
+        des = adsk.fusion.Design.cast(app.activeProduct)
+        a = des.attributes.itemByName('OsteotomyPlanner', 'next_bone') if des else None
+        if a is None:
+            return
+        ents = des.findEntityByToken(a.value)
+        a.deleteMe()
+        if ents:
+            sel.addSelection(ents[0])
+    except Exception:
+        log(traceback.format_exc())
+
+
 def on_created(app, cmd):
     cid = _cmd_id(cmd)
     o = load_settings()
@@ -1182,6 +1198,7 @@ def on_created(app, cmd):
         b = inputs.addSelectionInput('bone', 'Bone', 'The bone the curve lies on')
         b.addSelectionFilter('SolidBodies')
         b.addSelectionFilter('MeshBodies')
+        _prepick_bone(app, b)
         # 0, not 1: editing empties the boxes (the session holds the picks), and
         # a box short of its minimum greys OK whatever validate says
         b.setSelectionLimits(0, 1)
@@ -1272,6 +1289,7 @@ def on_created(app, cmd):
                                      'or Form body (a mesh: convert it first, Mesh to Part)')
         b.addSelectionFilter('SolidBodies')
         b.setSelectionLimits(1, 1)
+        _prepick_bone(app, b)
         c = inputs.addSelectionInput('curve', 'Outline', 'The closed curve - a 3D sketch '
                                      'on or near the bone; it is projected onto the bone '
                                      'along the bone\'s normals')
@@ -2974,20 +2992,20 @@ DEV_COMMANDS = {
     'terminate': dev_terminate,
 }
 
-# --- PSD toolbar tab (psd_tab.py, shared by the suite) ----------------------------------- #
+# --- PSI toolbar tab (psi_tab.py, shared by the suite) ----------------------------------- #
 
-PSD_ENTRIES = [(CMD_CURVE, 'implant'), (CMD_BASE, 'implant')]
+PSI_ENTRIES = [(CMD_CURVE, 'implant'), (CMD_BASE, 'implant')]
 
 
 def install(*args):
     res = _install_native(*args)
-    import psd_tab
-    psd_tab.adopt(args[1], PSD_ENTRIES)
+    import psi_tab
+    psi_tab.adopt(args[1], PSI_ENTRIES)
     return res
 
 
 def uninstall(ui):
-    import psd_tab
-    for cid, _g in PSD_ENTRIES:
-        psd_tab.unplace(ui, cid)
+    import psi_tab
+    for cid, _g in PSI_ENTRIES:
+        psi_tab.unplace(ui, cid)
     _uninstall_native(ui)

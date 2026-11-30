@@ -1,27 +1,27 @@
-"""PSD toolbar tab - shared by every add-in of the suite.
+"""PSI toolbar tab - shared by every add-in of the suite.
 
-Each add-in ships an IDENTICAL copy of this file (fusion-psd-suite/psd_tab.py is the
-master; tools/patch_psd_tab.py copies it). All add-ins run in one interpreter, so the
+Each add-in ships an IDENTICAL copy of this file (fusion-psi-suite/psi_tab.py is the
+master; tools/patch_psi_tab.py copies it). All add-ins run in one interpreter, so the
 first copy imported serves everyone; keeping them identical makes that harmless.
 
-place(ui, cmd_def, group) puts a button in the PSD tab of the Design workspace, in the
+place(ui, cmd_def, group) puts a button in the PSI tab of the Design workspace, in the
 panel of its function, creating tab and panel on first use and keeping the panel
 order below whatever order the add-ins happen to start in. unplace(ui, cmd_id)
 removes it and deletes the panel / tab once empty.
 """
 
 WORKSPACE = 'FusionSolidEnvironment'
-TAB_ID = 'PSDSuiteTab'
-TAB_NAME = 'PSD'
+TAB_ID = 'PSISuiteTab'
+LEGACY_TAB_IDS = ['PSDSuiteTab']
+TAB_NAME = 'PSI'
 
 # group key -> (panel id, panel name), in display order
 PANELS = [
-    ('mesh', 'PSDSuite_Mesh', 'Mesh'),
-    ('fit', 'PSDSuite_Fit', 'Fit'),
-    ('surface', 'PSDSuite_Surface', 'Surface'),
-    ('implant', 'PSDSuite_Implant', 'Implant'),
-    ('mechanism', 'PSDSuite_Mechanism', 'Mechanism'),
-    ('output', 'PSDSuite_Output', 'Output'),
+    ('mesh', 'PSISuite_Mesh', 'Mesh'),
+    ('fit', 'PSISuite_Fit', 'Fit'),
+    ('surface', 'PSISuite_Surface', 'Surface'),
+    ('implant', 'PSISuite_Implant', 'Implant'),
+    ('output', 'PSISuite_Output', 'Output'),
 ]
 
 
@@ -29,6 +29,13 @@ def _tab(ui, create):
     ws = ui.workspaces.itemById(WORKSPACE)
     if ws is None:
         return None
+    if create:
+        for old in LEGACY_TAB_IDS:
+            t = ws.toolbarTabs.itemById(old)
+            if t is not None:
+                for k in range(t.toolbarPanels.count - 1, -1, -1):
+                    t.toolbarPanels.item(k).deleteMe()
+                t.deleteMe()
     tab = ws.toolbarTabs.itemById(TAB_ID)
     if tab is None and create:
         tab = ws.toolbarTabs.add(TAB_ID, TAB_NAME)
@@ -67,7 +74,7 @@ def place(ui, cmd_def, group, promoted=True):
 
 def adopt(ui, entries):
     """entries: [(cmd_id, group)]. Moves each existing command's button out of
-    Fusion's own panels into the PSD tab. Returns the ids placed."""
+    Fusion's own panels into the PSI tab. Returns the ids placed."""
     own = set(pid for _g, pid, _n in PANELS)
     done = []
     for cmd_id, group in entries:

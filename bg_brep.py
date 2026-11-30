@@ -40,7 +40,7 @@ def outline_patch():
     path = os.path.join(os.path.dirname(ADDIN_DIR), 'OutlinePatch', 'op_core.py')
     if not os.path.exists(path):
         raise ValueError('Guide Base uses Outline Patch for the cutting curtain: '
-                         'install it (fusion-psd-suite, or its own install.ps1)')
+                         'install it (fusion-psi-suite, or its own install.ps1)')
     mod = sys.modules.get('op_core')
     if mod is not None and os.path.realpath(getattr(mod, '__file__', '')) == \
             os.path.realpath(path):

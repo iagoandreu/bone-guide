@@ -231,6 +231,15 @@ In the active component:
 
 Without an outline: one **Guide tube <name>** body per guide.
 
+**Drills from Osteotomy Planner (0.2+)** are linked to their trajectory line. For each
+one picked as a round guide, the tube and its hole are built ON that line - a pipe along
+it, its ends offset to the tube's span, then the drill's Move by T - instead of a fixed
+body. Editing the line in **Screw trajectories (editable)** then moves the tube and the
+hole with the screw and the drill. The tube's span along the line is fixed when it is
+built, so after a large re-angle check the tube still sits on the bone (re-run if not).
+Pentagonal tubes and other cylinders stay fixed bodies. Linked tubes need the active
+component at the origin (root, or an occurrence with no move).
+
 #### Checking the result
 
 The report gives the measured **gap between the base and the bone** and their

@@ -32,6 +32,7 @@ import adsk.fusion
 
 CM = 10.0
 MM = 0.1
+HOLE_EXT = 5.0                  # cm a line hole runs past each end of its line
 ADDIN_DIR = os.path.dirname(os.path.realpath(__file__))
 
 
@@ -1020,6 +1021,70 @@ def bone_normal(comp, bone, q, srv_ask):
     return tuple(srv_ask({'op': 'attach', 'pts': [[x * CM for x in q]]})['nrm'][0])
 
 
+# --------------------------------------------------------------------------- #
+# tubes and holes built on a trajectory line (Osteotomy Planner drills)
+# --------------------------------------------------------------------------- #
+
+def _apply(T, p):
+    return tuple(T[4 * r] * p[0] + T[4 * r + 1] * p[1] + T[4 * r + 2] * p[2] + T[4 * r + 3]
+                 for r in range(3))
+
+
+def link_frame(link):
+    """The linked line where the drill is (cm): start, unit direction, length."""
+    ln = link['line']
+    a, b = _v(ln.startSketchPoint.worldGeometry), _v(ln.endSketchPoint.worldGeometry)
+    if link.get('T'):
+        a, b = _apply(link['T'], a), _apply(link['T'], b)
+    d = _sub(b, a)
+    L = math.sqrt(_dot(d, d))
+    return a, _unit(d), L
+
+
+def line_usable(des, comp):
+    """A pipe in comp along a root sketch line lands at the line's world place only
+    when comp sits at the origin (root, or an occurrence with no transform)."""
+    occ = des.activeOccurrence
+    if comp == des.rootComponent or occ is None:
+        return True
+    return occ.transform2.isEqualTo(adsk.core.Matrix3D.create())
+
+
+def line_pipe(comp, link, R, s_lo, s_hi, name, label=None):
+    """Parametric cylinder of radius R on the link's sketch line, spanning s_lo..s_hi (cm)
+    along it from the line start (where the drill is): a pipe along the line, its end
+    caps offset to that span, then the drill's own move T. Editing the line moves it."""
+    ln = link['line']
+    L = link_frame(link)[2]
+    feats = comp.features
+    path = feats.createPath(ln, False)
+    pin = feats.pipeFeatures.createInput(path, adsk.fusion.FeatureOperations.NewBodyFeatureOperation)
+    pin.sectionSize = adsk.core.ValueInput.createByReal(2.0 * R)
+    label = label or name
+    pf = feats.pipeFeatures.add(pin)
+    pf.name = label
+    body = pf.bodies.item(0)
+    body.name = name
+    ends = (ln.startSketchPoint.worldGeometry, ln.endSketchPoint.worldGeometry)
+    # the start cap first: after it the body is long enough for any end-cap shrink
+    for k, d, tag in ((0, -s_lo, 'start'), (1, s_hi - L, 'end')):
+        if abs(d) < 1e-6:
+            continue
+        caps = [f for f in body.faces if f.geometry.surfaceType == adsk.core.SurfaceTypes.PlaneSurfaceType]
+        cap = min(caps, key=lambda f: f.pointOnFace.distanceTo(ends[k]))
+        of = feats.offsetFacesFeatures
+        o = of.add(of.createInput([cap], adsk.core.ValueInput.createByReal(d)))
+        o.name = '%s %s' % (label, tag)
+    if link.get('T'):
+        m = adsk.core.Matrix3D.create()
+        m.setWithArray(list(link['T']))
+        mi = feats.moveFeatures.createInput2(adsk.core.ObjectCollection.createWithArray([body]))
+        mi.defineAsFreeMove(m)
+        mv = feats.moveFeatures.add(mi)
+        mv.name = '%s to initial' % label
+    return body
+
+
 def build_tubes(app, comp, srv_ask, bone, guide, tubes, outline_cm, p, rep):
     """Each tube stands where its axis enters the bone on the guide's side (the
     engine's ray against the bone's triangles), is rounded, and trimmed by the
@@ -1032,7 +1097,11 @@ def build_tubes(app, comp, srv_ask, bone, guide, tubes, outline_cm, p, rep):
         nears = [t[3] for t in tubes]
         ref = principal_direction(nears) if len(nears) >= 2 else (0.0, 0.0, 1.0)
     built, rows = [], []
-    for (org, axis, r), kind, name, near in tubes:
+    des = adsk.fusion.Design.cast(app.activeProduct)
+    usable = line_usable(des, comp)
+    for t in tubes:
+        (org, axis, r), kind, name, near = t[:4]
+        link = t[4] if len(t) > 4 and usable else None
         a = _unit(axis)
         hits = axis_hits(comp, bone, org, a, srv_ask)
         if not hits:
@@ -1051,9 +1120,17 @@ def build_tubes(app, comp, srv_ask, bone, guide, tubes, outline_cm, p, rep):
         below = R * math.tan(tilt) + 0.2
         top = _add(hit, u, float(p['pent_h' if pent else 'guide_h']) * MM)
         e1, e2 = tube_frame(u, ref, float(p.get('guide_spin', 0.0)))
-        built.append({'name': name, 'kind': kind, 'top': top, 'u': u, 'R': R,
-                      'tmp': tube_tmp(kind, _add(hit, u, -below), top, R, e1, e2),
-                      'axis': (org, axis, r, kind), 'tilt_deg': round(math.degrees(tilt), 1)})
+        bottom = _add(hit, u, -below)
+        b = {'name': name, 'kind': kind, 'top': top, 'u': u, 'R': R,
+             'axis': (org, axis, r, kind, link), 'tilt_deg': round(math.degrees(tilt), 1)}
+        if link and kind != 'pent':
+            # round sleeve on the line itself: span measured along the line from its start
+            a0, w, _L = link_frame(link)
+            s = (_dot(_sub(bottom, a0), w), _dot(_sub(top, a0), w))
+            b['span'] = (min(s), max(s))
+        else:
+            b['tmp'] = tube_tmp(kind, bottom, top, R, e1, e2)
+        built.append(b)
     if not built:
         rep['tubes'] = rows
         return
@@ -1063,10 +1140,20 @@ def build_tubes(app, comp, srv_ask, bone, guide, tubes, outline_cm, p, rep):
     tag = run_tag()
     for i, b in enumerate(built):
         b['body_name'] = 'Guide tube %s%s.%d' % (b['name'], tag, i)
-    bodies, _ = add_bodies(comp, [b['tmp'] for b in built], [b['body_name'] for b in built])
+    baked = [b for b in built if 'tmp' in b]
+    if baked:
+        bodies, _ = add_bodies(comp, [b['tmp'] for b in baked], [b['body_name'] for b in baked])
+        for b, body in zip(baked, bodies):
+            b['body'] = body
+    for b in built:
+        if 'span' in b:
+            b['body'] = line_pipe(comp, b['axis'][4], b['R'], b['span'][0], b['span'][1], b['body_name'],
+                                  'Guide tube %s' % b['axis'][4].get('tid', b['name']))
     brep_bone = adsk.fusion.BRepBody.cast(bone) is not None
-    for b, body in zip(built, bodies):
-        row = {'name': b['name'], 'kind': b['kind'], 'tilt_deg': b['tilt_deg']}
+    for b in built:
+        body = b['body']
+        row = {'name': b['name'], 'kind': b['kind'], 'tilt_deg': b['tilt_deg'],
+               'on_line': 'span' in b}
         if b['kind'] == 'pent':
             # the five TOP edges, as on the hand-made guides; the long edges stay sharp
             rr = min(float(p['pent_top_round']) * MM, 0.45 * b['R'])
@@ -1143,14 +1230,15 @@ def measured_gap(comp, bone, name):
 
 def build_guide(app, bone, curves, tubes, holes, p, srv_ask, bone_paths, log=None):
     """bone: a solid, Form or mesh body (only its triangles are sampled);
-    curves: the closed outline; tubes [((origin, axis, r) mm, kind, name)];
+    curves: the closed outline; tubes [((origin, axis, r) mm, kind, name, near, link)]
+    (link optional: an Osteotomy Planner drill's line - tube and hole are built on it);
     holes [(origin, axis, r)] mm; p in mm; srv_ask: the engine; bone_paths: the
     bone's triangle files. Returns (body, report)."""
     log = log or (lambda *_: None)
     t0 = time.time()
     to_cm = lambda c: (tuple(x * MM for x in c[0]), tuple(c[1]), c[2] * MM)
     tubes = [(to_cm(t[0]), t[1], t[2], _cm(t[3]) if len(t) > 3 and t[3] else
-              to_cm(t[0])[0]) for t in tubes]
+              to_cm(t[0])[0]) + tuple(t[4:5]) for t in tubes]
     holes = [to_cm(c) for c in holes]
     des = adsk.fusion.Design.cast(app.activeProduct)
     comp = des.activeComponent
@@ -1166,18 +1254,26 @@ def build_guide(app, bone, curves, tubes, holes, p, srv_ask, bone_paths, log=Non
     cut = list(axes) + list(holes)
     if cut:
         tbm = adsk.fusion.TemporaryBRepManager.get()
-        tmps = []
+        tmps, hb = [], []
         for c in cut:
             org, axis, r = c[:3]
             kind = c[3] if len(c) > 3 else None
+            link = c[4] if len(c) > 4 else None
             key = {'cyl': 'hole_d', 'pent': 'pent_hole_d'}.get(kind)
             own = p.get('hole_from_cyl', True)
             rr = 0.5 * float(p[key]) * MM if key and not own and float(p.get(key, 0)) > 0 else r
             rep.setdefault('hole_d_mm', set()).add(round(2 * rr * CM, 2))
+            if link:
+                # on the line, HOLE_EXT past both of its ends: follows the line's edits
+                L = link_frame(link)[2]
+                hb.append(line_pipe(comp, link, rr, -HOLE_EXT, L + HOLE_EXT,
+                                    'Guide hole %s' % link.get('tid', '')))
+                continue
             a = _unit(axis)
             tmps.append(tbm.createCylinderOrCone(_pt(_add(org, a, -100.0)), rr,
                                                  _pt(_add(org, a, 100.0)), rr))
-        hb, _ = add_bodies(comp, tmps, ['Guide hole'] * len(tmps))
+        if tmps:
+            hb += add_bodies(comp, tmps, ['Guide hole'] * len(tmps))[0]
         if guide is not None:
             combine(comp, guide, hb, adsk.fusion.FeatureOperations.CutFeatureOperation, False)
         else:

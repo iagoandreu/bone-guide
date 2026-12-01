@@ -47,7 +47,7 @@ WORK = os.path.join(ADDIN_DIR, 'work')
 LOG_PATH = os.path.join(ADDIN_DIR, 'BoneGuide.log')
 SETTINGS_PATH = os.path.join(ADDIN_DIR, 'last_settings.json')
 RES_DIR = os.path.join(ADDIN_DIR, 'resources')
-VERSION = '0.3.0'
+VERSION = '0.4.0'
 ATTR = 'BoneGuide'
 
 CM = 10.0          # internal cm -> mm
@@ -1422,8 +1422,44 @@ def picked_tubes(inputs):
             name = getattr(e, 'name', '') or getattr(getattr(e, 'body', None), 'name', '')
             for c in cylinders([e]):
                 if not any(_same_axis(c, t[0]) for t in tubes):
-                    tubes.append((c, kind, name, cylinder_centre(e)))
+                    tubes.append((c, kind, name, cylinder_centre(e), drill_link(e)))
     return tubes
+
+
+OSP = 'OsteotomyPlanner'
+
+
+def drill_link(e):
+    """An Osteotomy Planner drill (0.2+) knows its trajectory line: {'tid', 'line', 'T'}.
+    The round tube and the hole are then built on that line (moved by T for the distal
+    fragment), so editing the line in 'Screw trajectories (editable)' moves them too."""
+    b = adsk.fusion.BRepBody.cast(e)
+    if b is None:
+        f = adsk.fusion.BRepFace.cast(e)
+        b = f.body if f else None
+    if b is None:
+        return None
+    b = b.nativeObject or b
+    a = b.attributes.itemByName(OSP, 'drill_of')
+    if not a:
+        return None
+    des = b.parentComponent.parentDesign
+    ln = None
+    for t in des.findAttributes(OSP, 'traj_id'):
+        s = adsk.fusion.SketchLine.cast(t.parent)
+        if t.value == a.value and s and s.isValid:
+            ln = s
+            break
+    if ln is None:
+        return None
+    fr = ln.attributes.itemByName(OSP, 'fragment')
+    T = None
+    if fr and fr.value == 'distal':
+        ta = des.attributes.itemByName(OSP, 'T')
+        if not ta:
+            return None
+        T = json.loads(ta.value)
+    return {'tid': a.value, 'line': ln, 'T': T}
 
 
 def cylinder_centre(e):

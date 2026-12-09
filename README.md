@@ -144,7 +144,7 @@ folder).
 
 Use it after the bone is in Fusion (the segmented STL as a mesh body, or a solid)
 and the drill or screw trajectories exist as cylinders. It gives the outline of the
-guide or plate footprint on the bone, which Guide Base (or Outline Patch) then
+guide or plate footprint on the bone, which Guide Base then
 turns into the bone-contacting base.
 
 #### Known limits

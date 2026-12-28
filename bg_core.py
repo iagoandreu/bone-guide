@@ -53,6 +53,10 @@ ATTR = 'BoneGuide'
 CM = 10.0          # internal cm -> mm
 MM = 0.1           # mm -> internal cm
 NO_WINDOW = 0x08000000 if os.name == 'nt' else 0
+# Fusion's embedded Python sets PYTHONHOME/PYTHONPATH; an external interpreter
+# inheriting them dies at startup (macOS), so launch it without them.
+EXT_ENV = {k: v for k, v in os.environ.items()
+           if not (k.startswith('PYTHON') or k == '__PYVENV_LAUNCHER__')}
 
 CMD_CURVE = 'BoneGuide_Curve'
 CMD_BASE = 'BoneGuide_Base'
@@ -224,7 +228,7 @@ def find_python():
     for c in cands:
         try:
             r = subprocess.run(c + ['-c', 'import numpy, scipy, trimesh, pyvista'],
-                               capture_output=True, timeout=90, creationflags=NO_WINDOW)
+                               capture_output=True, timeout=90, creationflags=NO_WINDOW, env=EXT_ENV)
             if r.returncode == 0:
                 return c
         except Exception:
@@ -259,7 +263,7 @@ class Server:
     def __init__(self):
         self.proc = subprocess.Popen(python_cmd() + [ENGINE, '--serve'],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.DEVNULL, creationflags=NO_WINDOW,
+                                     stderr=subprocess.DEVNULL, creationflags=NO_WINDOW, env=EXT_ENV,
                                      text=True, bufsize=1)
         self.bone_key = None
         self.engine_mtime = _engine_mtime()
@@ -340,7 +344,7 @@ def run_engine(job, ui=None, title='Guide Base', timeout=3600):
     with open(jp, 'w', encoding='utf-8') as fh:
         json.dump(job, fh)
     proc = subprocess.Popen(python_cmd() + [ENGINE, jp, op], stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, creationflags=NO_WINDOW)
+                            stderr=subprocess.PIPE, creationflags=NO_WINDOW, env=EXT_ENV)
     pd = None
     if ui is not None:
         pd = ui.createProgressDialog()
